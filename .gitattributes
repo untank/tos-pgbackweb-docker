@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.ini text eol=lf
+*.lang text eol=lf

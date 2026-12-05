@@ -1,0 +1,74 @@
+version: "3.8"
+
+services:
+  pgbackweb:
+    image: eduardolat/pgbackweb:0.5.2
+    container_name: pgbackweb
+    restart: unless-stopped
+    ports:
+      - "8085:8085"
+    volumes:
+      - /Volume1/DockerAppData/pgbackweb/data:/data
+      - /Volume1/DockerAppData/pgbackweb/backups:/backups
+    environment:
+      - TZ=Asia/Shanghai
+      - TZ=${TZ:-Asia/Shanghai}
+      - PBW_LISTEN_HOST=0.0.0.0
+      - PBW_LISTEN_PORT=8085
+      - PBW_POSTGRES_CONN_STRING=postgresql://pgbackweb@pgbackweb-db:5432/pgbackweb?sslmode=disable
+    user: "1000:1000"
+    depends_on:
+      pgbackweb-db:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        umask 077
+        keyfile=/data/encryption_key
+        if [ ! -s "$$keyfile" ]; then
+          head -c 32 /dev/urandom | base64 | tr -d '\n' > "$$keyfile"
+        fi
+        export PBW_ENCRYPTION_KEY="$$(cat "$$keyfile")"
+        n=0
+        until goose -dir ./internal/database/migrations postgres "$$PBW_POSTGRES_CONN_STRING" up; do
+          n=$$((n+1))
+          if [ "$$n" -ge 60 ]; then
+            echo "database migrations failed after $$n attempts" >&2
+            exit 1
+          fi
+          echo "waiting for database, retry $$n" >&2
+          sleep 2
+        done
+        exec ./dist/app
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8085/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  pgbackweb-db:
+    image: postgres:18
+    container_name: pgbackweb-db
+    restart: unless-stopped
+    volumes:
+      - /Volume1/DockerAppData/pgbackweb/pgdata:/var/lib/postgresql
+    environment:
+      - TZ=Asia/Shanghai
+      - POSTGRES_USER=pgbackweb
+      - POSTGRES_DB=pgbackweb
+      - POSTGRES_HOST_AUTH_METHOD=trust
+    user: "999:999"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgbackweb -d pgbackweb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 8085
+    protocol: http
