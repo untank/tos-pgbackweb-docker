@@ -1,7 +1,7 @@
 # PG Back Web for TOS 7 · Docker application
 
 TOS 7 Docker application package for PG Back Web 0.5.2 (package version
-`0.5.2-1`). App Center installs the package through DockerEngine and runs the
+`0.5.2-2`). App Center installs the package through DockerEngine and runs the
 upstream `eduardolat/pgbackweb:0.5.2` and `postgres:18` images.
 
 ## Package
