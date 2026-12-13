@@ -13,7 +13,7 @@ services:
         chown -R 1000:1000 /data /backups
         chown -R 999:999 /pgdata
     cap_drop: ["ALL"]
-    cap_add: ["CHOWN"]
+    cap_add: ["CHOWN", "FOWNER", "DAC_OVERRIDE"]
     volumes:
       - /Volume1/DockerAppData/pgbackweb/data:/data
       - /Volume1/DockerAppData/pgbackweb/backups:/backups
