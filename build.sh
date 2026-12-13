@@ -45,6 +45,7 @@ python3 - "$APPID" <<'PY'
 import json
 import sys
 import os
+import re
 
 appid = sys.argv[1]
 with open("config.ini", encoding="utf-8") as fh:
@@ -75,6 +76,8 @@ if cfg.get("compose_project") != appid:
     raise SystemExit("config.ini: compose_project must equal id")
 if cfg.get("user") != appid:
     raise SystemExit("config.ini: user must equal id for this PoC")
+if not re.fullmatch(r"\d+(\.\d+){0,3}(-[0-9A-Za-z.]+)?", str(cfg.get("version", ""))):
+    raise SystemExit("config.ini: bad version format")
 if not os.path.isfile(f"{appid}.svg"):
     raise SystemExit(f"missing icon: {appid}.svg")
 print("config.ini OK")
@@ -91,6 +94,8 @@ if raw.startswith(b"\xef\xbb\xbf"):
     raise SystemExit("app.lang: UTF-8 BOM is not allowed")
 if b"\r\n" in raw:
     raise SystemExit("app.lang: CRLF is not allowed")
+if b";" in raw:
+    raise SystemExit("app.lang: semicolon (;) is not allowed")
 
 cp = configparser.ConfigParser(interpolation=None, strict=False)
 cp.read_string(raw.decode("utf-8"))
@@ -178,6 +183,8 @@ if "x-app-meta:" not in text:
     raise SystemExit("docker-compose.yml: x-app-meta is required for a WebUI app")
 if "condition: service_healthy" not in text:
     raise SystemExit("docker-compose.yml: depends_on healthy condition is required")
+if "condition: service_completed_successfully" not in text:
+    raise SystemExit("docker-compose.yml: init completion condition is required")
 if re.search(r"^\s*-?\s*/Volume\*", text, re.M):
     raise SystemExit("docker-compose.yml: /Volume* is not allowed")
 print("docker-compose.yml basic checks OK")
@@ -196,18 +203,20 @@ with open("docker-compose.yml", encoding="utf-8") as fh:
     doc = yaml.safe_load(fh)
 
 services = doc.get("services")
-if not isinstance(services, dict) or set(services) != {"pgbackweb", "pgbackweb-db"}:
-    raise SystemExit("compose: expected services pgbackweb and pgbackweb-db")
+expected_services = {"pgbackweb", "pgbackweb-db", "pgbackweb-init"}
+if not isinstance(services, dict) or set(services) != expected_services:
+    raise SystemExit("compose: expected services pgbackweb, pgbackweb-db and pgbackweb-init")
 
 for name, svc in services.items():
     if not svc.get("image"):
         raise SystemExit(f"compose: {name} has no image")
     if not svc.get("user"):
-        raise SystemExit(f"compose: {name} has no non-root user")
-    if "healthcheck" not in svc:
-        raise SystemExit(f"compose: {name} has no healthcheck")
-    if svc.get("restart") != "unless-stopped":
-        raise SystemExit(f"compose: {name} restart must be unless-stopped")
+        raise SystemExit(f"compose: {name} has no user")
+    if name != "pgbackweb-init":
+        if "healthcheck" not in svc:
+            raise SystemExit(f"compose: {name} has no healthcheck")
+        if svc.get("restart") != "unless-stopped":
+            raise SystemExit(f"compose: {name} restart must be unless-stopped")
     if svc.get("privileged"):
         raise SystemExit(f"compose: {name} uses privileged")
     if svc.get("network_mode") == "host":
@@ -217,6 +226,30 @@ for name, svc in services.items():
     image = str(svc.get("image", ""))
     if image.endswith(":latest") or ":" not in image:
         raise SystemExit(f"compose: {name} must use a fixed image tag")
+
+init = services["pgbackweb-init"]
+if init.get("container_name") != "pgbackweb-init":
+    raise SystemExit("compose: pgbackweb-init container_name must be pgbackweb-init")
+if init.get("user") != "0:0":
+    raise SystemExit("compose: pgbackweb-init user must be 0:0")
+if init.get("restart") != "no":
+    raise SystemExit("compose: pgbackweb-init restart must be 'no'")
+if init.get("image") != "postgres:18":
+    raise SystemExit("compose: pgbackweb-init image must be postgres:18")
+if "healthcheck" in init:
+    raise SystemExit("compose: pgbackweb-init must not have a healthcheck")
+init_vols = init.get("volumes") or []
+for required_vol in (
+    "/Volume1/DockerAppData/pgbackweb/data:/data",
+    "/Volume1/DockerAppData/pgbackweb/backups:/backups",
+    "/Volume1/DockerAppData/pgbackweb/pgdata:/pgdata",
+):
+    if required_vol not in init_vols:
+        raise SystemExit(f"compose: pgbackweb-init missing volume {required_vol}")
+if "ALL" not in (init.get("cap_drop") or []):
+    raise SystemExit("compose: pgbackweb-init must drop all capabilities")
+if "CHOWN" not in (init.get("cap_add") or []):
+    raise SystemExit("compose: pgbackweb-init must add CHOWN")
 
 app = services["pgbackweb"]
 if app.get("container_name") != "pgbackweb":
@@ -229,13 +262,20 @@ if "/Volume1/DockerAppData/pgbackweb/data:/data" not in (app.get("volumes") or [
     raise SystemExit("compose: pgbackweb must bind absolute data and backups paths")
 if "PBW_POSTGRES_CONN_STRING=postgresql://pgbackweb@pgbackweb-db:5432/pgbackweb?sslmode=disable" not in (app.get("environment") or []):
     raise SystemExit("compose: pgbackweb metadata DB connection string is missing")
-dep = (app.get("depends_on") or {}).get("pgbackweb-db") or {}
-if dep.get("condition") != "service_healthy":
+app_deps = app.get("depends_on") or {}
+db_dep = app_deps.get("pgbackweb-db") or {}
+if db_dep.get("condition") != "service_healthy":
     raise SystemExit("compose: pgbackweb must depend on a healthy pgbackweb-db")
+init_dep = app_deps.get("pgbackweb-init") or {}
+if init_dep.get("condition") != "service_completed_successfully":
+    raise SystemExit("compose: pgbackweb must depend on pgbackweb-init completion")
 
 db = services["pgbackweb-db"]
 if db.get("user") != "999:999":
     raise SystemExit("compose: pgbackweb-db user must be 999:999")
+db_init_dep = (db.get("depends_on") or {}).get("pgbackweb-init") or {}
+if db_init_dep.get("condition") != "service_completed_successfully":
+    raise SystemExit("compose: pgbackweb-db must depend on pgbackweb-init completion")
 if "/Volume1/DockerAppData/pgbackweb/pgdata:/var/lib/postgresql" not in (db.get("volumes") or []):
     raise SystemExit("compose: pgbackweb-db must bind absolute pgdata:/var/lib/postgresql")
 for required_env in (

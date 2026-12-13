@@ -1,6 +1,24 @@
-version: "3.8"
-
 services:
+  pgbackweb-init:
+    image: postgres:18
+    container_name: pgbackweb-init
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /data /backups /pgdata
+        chmod 700 /data /backups /pgdata
+        chown -R 1000:1000 /data /backups
+        chown -R 999:999 /pgdata
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN"]
+    volumes:
+      - /Volume1/DockerAppData/pgbackweb/data:/data
+      - /Volume1/DockerAppData/pgbackweb/backups:/backups
+      - /Volume1/DockerAppData/pgbackweb/pgdata:/pgdata
+
   pgbackweb:
     image: eduardolat/pgbackweb:0.5.2
     container_name: pgbackweb
@@ -12,12 +30,13 @@ services:
       - /Volume1/DockerAppData/pgbackweb/backups:/backups
     environment:
       - TZ=Asia/Shanghai
-      - TZ=${TZ:-Asia/Shanghai}
       - PBW_LISTEN_HOST=0.0.0.0
       - PBW_LISTEN_PORT=8085
       - PBW_POSTGRES_CONN_STRING=postgresql://pgbackweb@pgbackweb-db:5432/pgbackweb?sslmode=disable
     user: "1000:1000"
     depends_on:
+      pgbackweb-init:
+        condition: service_completed_successfully
       pgbackweb-db:
         condition: service_healthy
     command:
@@ -61,6 +80,9 @@ services:
       - POSTGRES_DB=pgbackweb
       - POSTGRES_HOST_AUTH_METHOD=trust
     user: "999:999"
+    depends_on:
+      pgbackweb-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pgbackweb -d pgbackweb"]
       interval: 10s
