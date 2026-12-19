@@ -230,8 +230,8 @@ for name, svc in services.items():
 init = services["pgbackweb-init"]
 if init.get("container_name") != "pgbackweb-init":
     raise SystemExit("compose: pgbackweb-init container_name must be pgbackweb-init")
-if init.get("user") != "0:0":
-    raise SystemExit("compose: pgbackweb-init user must be 0:0")
+if init.get("user") != "1000:1000":
+    raise SystemExit("compose: pgbackweb-init user must be 1000:1000 (non-root)")
 if init.get("restart") != "no":
     raise SystemExit("compose: pgbackweb-init restart must be 'no'")
 if init.get("image") != "postgres:18":
@@ -248,8 +248,12 @@ for required_vol in (
         raise SystemExit(f"compose: pgbackweb-init missing volume {required_vol}")
 if "ALL" not in (init.get("cap_drop") or []):
     raise SystemExit("compose: pgbackweb-init must drop all capabilities")
-if "CHOWN" not in (init.get("cap_add") or []):
-    raise SystemExit("compose: pgbackweb-init must add CHOWN")
+if init.get("cap_add"):
+    raise SystemExit("compose: pgbackweb-init must not add capabilities")
+init_cmd = " ".join(str(c) for c in (init.get("command") or []))
+for needle in ("/data/pg_password", "/data", "/backups", "/pgdata"):
+    if needle not in init_cmd:
+        raise SystemExit(f"compose: pgbackweb-init command is missing {needle}")
 
 app = services["pgbackweb"]
 if app.get("container_name") != "pgbackweb":
@@ -258,10 +262,21 @@ if "8085:8085" not in (app.get("ports") or []):
     raise SystemExit("compose: pgbackweb must publish 8085:8085")
 if app.get("user") != "1000:1000":
     raise SystemExit("compose: pgbackweb user must be 1000:1000")
-if "/Volume1/DockerAppData/pgbackweb/data:/data" not in (app.get("volumes") or []) or "/Volume1/DockerAppData/pgbackweb/backups:/backups" not in (app.get("volumes") or []):
-    raise SystemExit("compose: pgbackweb must bind absolute data and backups paths")
-if "PBW_POSTGRES_CONN_STRING=postgresql://pgbackweb@pgbackweb-db:5432/pgbackweb?sslmode=disable" not in (app.get("environment") or []):
-    raise SystemExit("compose: pgbackweb metadata DB connection string is missing")
+if app.get("image") != "eduardolat/pgbackweb:0.6.2":
+    raise SystemExit("compose: pgbackweb image must be eduardolat/pgbackweb:0.6.2")
+for required_vol in (
+    "/Volume1/DockerAppData/pgbackweb/data:/data",
+    "/Volume1/DockerAppData/pgbackweb/backups:/backups",
+):
+    if required_vol not in (app.get("volumes") or []):
+        raise SystemExit(f"compose: pgbackweb missing volume {required_vol}")
+app_env = app.get("environment") or []
+if any(str(item).startswith("PBW_POSTGRES_CONN_STRING=") for item in app_env):
+    raise SystemExit("compose: pgbackweb connection string must be built at runtime, not hard-coded")
+app_command = " ".join(str(c) for c in (app.get("command") or []))
+for needle in ("PBW_POSTGRES_CONN_STRING", "/data/pg_password", "/data/encryption_key", "docker-entrypoint.sh"):
+    if needle not in app_command:
+        raise SystemExit(f"compose: pgbackweb command is missing {needle}")
 app_deps = app.get("depends_on") or {}
 db_dep = app_deps.get("pgbackweb-db") or {}
 if db_dep.get("condition") != "service_healthy":
@@ -271,20 +286,26 @@ if init_dep.get("condition") != "service_completed_successfully":
     raise SystemExit("compose: pgbackweb must depend on pgbackweb-init completion")
 
 db = services["pgbackweb-db"]
-if db.get("user") != "999:999":
-    raise SystemExit("compose: pgbackweb-db user must be 999:999")
+if db.get("user") != "1000:1000":
+    raise SystemExit("compose: pgbackweb-db user must be 1000:1000")
 db_init_dep = (db.get("depends_on") or {}).get("pgbackweb-init") or {}
 if db_init_dep.get("condition") != "service_completed_successfully":
     raise SystemExit("compose: pgbackweb-db must depend on pgbackweb-init completion")
 if "/Volume1/DockerAppData/pgbackweb/pgdata:/var/lib/postgresql" not in (db.get("volumes") or []):
     raise SystemExit("compose: pgbackweb-db must bind absolute pgdata:/var/lib/postgresql")
+if "/Volume1/DockerAppData/pgbackweb/data:/data:ro" not in (db.get("volumes") or []):
+    raise SystemExit("compose: pgbackweb-db must mount data read-only for the password file")
 for required_env in (
     "POSTGRES_USER=pgbackweb",
     "POSTGRES_DB=pgbackweb",
-    "POSTGRES_HOST_AUTH_METHOD=trust",
+    "POSTGRES_PASSWORD_FILE=/data/pg_password",
 ):
     if required_env not in (db.get("environment") or []):
         raise SystemExit(f"compose: pgbackweb-db missing environment {required_env}")
+if any(str(item).startswith("POSTGRES_HOST_AUTH_METHOD=") for item in (db.get("environment") or [])):
+    raise SystemExit("compose: pgbackweb-db must not use trust authentication")
+if any(str(item).startswith("POSTGRES_PASSWORD=") for item in (db.get("environment") or [])):
+    raise SystemExit("compose: pgbackweb-db password must come from a generated file")
 
 meta = (doc.get("x-app-meta") or {}).get("web") or {}
 if meta.get("port") != 8085 or meta.get("protocol") != "http":

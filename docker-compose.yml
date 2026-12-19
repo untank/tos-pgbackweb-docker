@@ -3,24 +3,25 @@ services:
     image: postgres:18
     container_name: pgbackweb-init
     restart: "no"
-    user: "0:0"
+    user: "1000:1000"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         set -e
+        umask 077
         mkdir -p /data /backups /pgdata
-        chmod 700 /data /backups /pgdata
-        chown -R 1000:1000 /data /backups
-        chown -R 999:999 /pgdata
+        if [ ! -s /data/pg_password ]; then
+          head -c 24 /dev/urandom | od -An -tx1 | tr -d '[:space:]' > /data/pg_password
+        fi
+        chmod 600 /data/pg_password
     cap_drop: ["ALL"]
-    cap_add: ["CHOWN", "FOWNER", "DAC_OVERRIDE"]
     volumes:
       - /Volume1/DockerAppData/pgbackweb/data:/data
       - /Volume1/DockerAppData/pgbackweb/backups:/backups
       - /Volume1/DockerAppData/pgbackweb/pgdata:/pgdata
 
   pgbackweb:
-    image: eduardolat/pgbackweb:0.5.2
+    image: eduardolat/pgbackweb:0.6.2
     container_name: pgbackweb
     restart: unless-stopped
     ports:
@@ -32,16 +33,14 @@ services:
       - TZ=Asia/Shanghai
       - PBW_LISTEN_HOST=0.0.0.0
       - PBW_LISTEN_PORT=8085
-      - PBW_POSTGRES_CONN_STRING=postgresql://pgbackweb@pgbackweb-db:5432/pgbackweb?sslmode=disable
     user: "1000:1000"
     depends_on:
       pgbackweb-init:
         condition: service_completed_successfully
       pgbackweb-db:
         condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - sh
-      - -c
       - |
         set -e
         umask 077
@@ -49,18 +48,10 @@ services:
         if [ ! -s "$$keyfile" ]; then
           head -c 32 /dev/urandom | base64 | tr -d '\n' > "$$keyfile"
         fi
+        PGPASS="$$(cat /data/pg_password)"
         export PBW_ENCRYPTION_KEY="$$(cat "$$keyfile")"
-        n=0
-        until goose -dir ./internal/database/migrations postgres "$$PBW_POSTGRES_CONN_STRING" up; do
-          n=$$((n+1))
-          if [ "$$n" -ge 60 ]; then
-            echo "database migrations failed after $$n attempts" >&2
-            exit 1
-          fi
-          echo "waiting for database, retry $$n" >&2
-          sleep 2
-        done
-        exec ./dist/app
+        export PBW_POSTGRES_CONN_STRING="postgresql://pgbackweb:$${PGPASS}@pgbackweb-db:5432/pgbackweb?sslmode=disable"
+        exec /usr/local/bin/docker-entrypoint.sh
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8085/api/v1/health || exit 1"]
       interval: 30s
@@ -74,12 +65,13 @@ services:
     restart: unless-stopped
     volumes:
       - /Volume1/DockerAppData/pgbackweb/pgdata:/var/lib/postgresql
+      - /Volume1/DockerAppData/pgbackweb/data:/data:ro
     environment:
       - TZ=Asia/Shanghai
       - POSTGRES_USER=pgbackweb
       - POSTGRES_DB=pgbackweb
-      - POSTGRES_HOST_AUTH_METHOD=trust
-    user: "999:999"
+      - POSTGRES_PASSWORD_FILE=/data/pg_password
+    user: "1000:1000"
     depends_on:
       pgbackweb-init:
         condition: service_completed_successfully
